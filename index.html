@@ -204,6 +204,39 @@
   <!-- ====================== TAB: DATOS COMUNES ====================== -->
   <div class="tab-panel active" id="tab-comunes">
 
+  <section class="card" id="marchCard">
+    <h2>Cargar desde march.es<small>Rellena los datos del acto con su ficha de la web. Revisa siempre el resultado.</small></h2>
+    <div class="row">
+      <div class="field" style="flex:1;">
+        <label>Próximos actos</label>
+        <select id="marchAgenda"><option value="">— Pulsa «Cargar agenda» —</option></select>
+      </div>
+      <div class="field" style="flex:0 0 auto;">
+        <label>&nbsp;</label>
+        <button type="button" class="btn small" id="marchAgendaBtn">Cargar agenda</button>
+      </div>
+    </div>
+    <div class="field">
+      <label>…o pega el enlace de la ficha</label>
+      <input type="text" id="marchUrl" placeholder="https://www.march.es/es/madrid/concierto/...">
+    </div>
+    <div class="field" id="marchSesionField" style="display:none;">
+      <label>Sesión</label>
+      <select id="marchSesion"></select>
+    </div>
+    <button type="button" class="btn primary" id="marchLoadBtn">Rellenar desde la web</button>
+    <div class="output-hint" id="marchStatus" style="margin-top:10px;"></div>
+    <details id="marchConfig" style="margin-top:12px;">
+      <summary style="cursor:pointer;color:var(--muted);font-size:0.85rem;">Configuración</summary>
+      <div class="field" style="margin-top:10px;margin-bottom:0;">
+        <label>URL del lector de march.es (Google Apps Script) — configúrala una vez</label>
+        <input type="text" id="marchProxyUrl" placeholder="https://script.google.com/macros/s/.../exec">
+        <div class="output-hint">Se guarda en este navegador.</div>
+      </div>
+    </details>
+  </section>
+
+
   <section class="card">
     <h2>Datos del acto<small>Se usan en el email, la escaleta y la hoja de servicio</small></h2>
     <div class="field">
@@ -3075,6 +3108,351 @@ applyTipoVisibility();
 applyTipoDefaults();
 applyFormatoDefaults();
 renderHojaServicioFields();
+
+
+/* ---------- Lector de fichas de march.es ---------- */
+const MARCH_MESES = {enero:1,febrero:2,marzo:3,abril:4,mayo:5,junio:6,julio:7,agosto:8,septiembre:9,octubre:10,noviembre:11,diciembre:12};
+const MARCH_DIAS = ['domingo','lunes','martes','miércoles','jueves','viernes','sábado'];
+
+function marchLimpia(s){ return String(s || '').replace(/\s+/g, ' ').trim(); }
+
+// Convierte un nodo en texto con *cursiva* y **negrita** (formato de la escaleta)
+function marchTextoRico(node, conNegrita){
+  let out = '';
+  node.childNodes.forEach(n => {
+    if(n.nodeType === 3){ out += n.textContent; return; }
+    if(n.nodeType !== 1) return;
+    const tag = n.tagName.toLowerCase();
+    const dentro = marchTextoRico(n, conNegrita);
+    if(tag === 'em' || tag === 'i') out += dentro.trim() ? `*${dentro.trim()}*` : dentro;
+    else if((tag === 'strong' || tag === 'b') && conNegrita) out += dentro.trim() ? `**${dentro.trim()}**` : dentro;
+    else if(tag === 'br') out += '\n';
+    else out += dentro;
+  });
+  return out.replace(/[ \t]+/g, ' ');
+}
+
+// Texto de intérpretes/ponentes respetando los saltos de línea de la web
+function marchPerformers(doc){
+  const p = doc.querySelector('.c-hero__performers');
+  if(!p) return [];
+  const clon = p.cloneNode(true);
+  clon.querySelectorAll('br').forEach(br => br.replaceWith('\n'));
+  clon.querySelectorAll('p').forEach(par => par.append('\n'));
+  return clon.textContent.split('\n').map(marchLimpia).filter(Boolean);
+}
+
+function parseMarchActo(html, url){
+  const doc = new DOMParser().parseFromString(html, 'text/html');
+  const h1 = doc.querySelector('h1');
+  if(!h1) throw new Error('No parece la ficha de un acto de march.es');
+  const cab = h1.closest('.col-md-8') || h1.parentElement.parentElement;
+
+  const formatoCab = marchLimpia(cab && cab.querySelector('.c-titular-contenido') && cab.querySelector('.c-titular-contenido').textContent);
+  const cicloCab = marchLimpia(cab && cab.querySelector('.c-titular-cuarto-nivel') && cab.querySelector('.c-titular-cuarto-nivel').textContent);
+  const detalles = [...doc.querySelectorAll('.p-acto__detail-item')].map(e => marchLimpia(e.textContent));
+  const detTxt = detalles.join(' | ');
+
+  const fmtDet = (detTxt.match(/Formato:\s*([^|]+)/) || [])[1];
+  const cicloDet = (detTxt.match(/(?:^|\|\s*)Ciclo\s+([^|]+)/) || [])[1];
+  const formato = marchLimpia(fmtDet || formatoCab);
+  const ciclo = marchLimpia(cicloCab || cicloDet || '');
+
+  // Sesiones: "miércoles 13 de enero 2027, 18:30h"
+  const textoTodo = doc.body.textContent.replace(/\s+/g, ' ');
+  const re = /(lunes|martes|miércoles|jueves|viernes|sábado|domingo) (\d{1,2}) de ([a-záéíóú]+) (\d{4}), (\d{1,2}:\d{2})h/gi;
+  const vistas = new Set();
+  const sesiones = [];
+  let m;
+  while((m = re.exec(textoTodo))){
+    const mes = MARCH_MESES[m[3].toLowerCase()];
+    if(!mes) continue;
+    const iso = `${m[4]}-${String(mes).padStart(2,'0')}-${m[2].padStart(2,'0')}`;
+    const hora = m[5].padStart(5, '0');
+    const k = iso + ' ' + hora;
+    if(vistas.has(k)) continue;
+    vistas.add(k);
+    sesiones.push({ fecha: iso, hora, dia: m[1].toLowerCase(), etiqueta: `${m[1]} ${m[2]} de ${m[3]} ${m[4]}, ${hora}` });
+  }
+
+  // Programa: una entrada por obra, con su compositor
+  const obras = [];
+  doc.querySelectorAll('.interpretaciones > li').forEach(li => {
+    const comps = [...li.querySelectorAll('.compositores > li')].map(c => marchLimpia(marchTextoRico(c, false)));
+    const compositor = comps.join(' / ');
+    const lista = [...li.querySelectorAll('.obras > li')];
+    if(!lista.length && compositor) obras.push({ compositor, obra: '' });
+    lista.forEach(o => obras.push({ compositor, obra: marchLimpia(marchTextoRico(o, false)) }));
+  });
+
+  // Directo y avisos
+  const directoTxt = (detalles.find(d => /en directo/i.test(d)) || '');
+  const soloAuditorio = (detTxt.match(/El acto del (lunes|martes|miércoles|jueves|viernes|sábado|domingo) podrá verse solamente en el Auditorio/i) || [])[1];
+  const entrevistaPrevia = (directoTxt.match(/entrevista previa a las (\d{1,2}:\d{2})/i) || [])[1] || '';
+  const duracion = (detTxt.match(/Duración:\s*([^|]+)/) || [])[1] || '';
+
+  return {
+    url,
+    seccion: (url.match(/\/es\/madrid\/([a-z-]+)\//) || [])[1] || '',
+    acto: marchLimpia(h1.textContent),
+    formato, ciclo,
+    performers: marchPerformers(doc),
+    sesiones, obras,
+    directo: !!directoTxt,
+    directoTxt,
+    radio: /RNE|Radio Clásica/i.test(directoTxt),
+    soloAuditorioDia: soloAuditorio ? soloAuditorio.toLowerCase() : '',
+    entrevistaPrevia,
+    salonAzul: /Sal[oó]n Azul/i.test(detTxt),
+    duracion: marchLimpia(duracion),
+    detalles
+  };
+}
+
+// Lista de próximos actos a partir de la página de agenda (www.march.es/es/madrid)
+function parseMarchAgenda(html){
+  const doc = new DOMParser().parseFromString(html, 'text/html');
+  const vistos = new Set();
+  const lista = [];
+  doc.querySelectorAll('a[href*="/es/madrid/"]').forEach(a => {
+    const href = a.getAttribute('href');
+    if(!/\/es\/madrid\/(concierto|conferencia|especiales)\/[a-z0-9-]+/.test(href)) return;
+    const abs = href.startsWith('http') ? href : 'https://www.march.es' + href;
+    if(vistos.has(abs)) return;
+    let el = a;
+    for(let i = 0; i < 6 && el; i++){
+      if(/\b20\d\d\b/.test(el.textContent || '') && (el.textContent || '').length < 400) break;
+      el = el.parentElement;
+    }
+    const txt = marchLimpia(el && /\b20\d\d\b/.test(el.textContent) ? el.textContent : a.textContent);
+    vistos.add(abs);
+    lista.push({ url: abs, texto: txt || abs.split('/').pop() });
+  });
+  return lista;
+}
+
+/* ---------- Cargar desde march.es ---------- */
+const LS_MARCH_PROXY = 'et_march_proxy_url';
+const marchProxyInput = document.getElementById('marchProxyUrl');
+marchProxyInput.value = localStorage.getItem(LS_MARCH_PROXY) || '';
+marchProxyInput.addEventListener('change', ()=> localStorage.setItem(LS_MARCH_PROXY, marchProxyInput.value.trim()));
+
+let marchDatos = null;
+
+function marchStatus(msg, error){
+  const el = document.getElementById('marchStatus');
+  el.innerHTML = msg;
+  el.style.color = error ? '#c0392b' : '';
+}
+
+async function marchFetch(url){
+  const proxy = marchProxyInput.value.trim();
+  if(!proxy){
+    document.getElementById('marchConfig').open = true;
+    throw new Error('Falta la URL del lector de march.es (Configuración, abajo).');
+  }
+  const r = await fetch(proxy + (proxy.includes('?') ? '&' : '?') + 'url=' + encodeURIComponent(url));
+  const txt = await r.text();
+  if(!r.ok || txt.startsWith('ERROR:')) throw new Error(txt.replace(/^ERROR:\s*/, '') || ('HTTP ' + r.status));
+  return txt;
+}
+
+// Pone un valor y avisa a la app como si lo hubiera escrito el usuario
+function marchSet(id, value){
+  const el = document.getElementById(id);
+  if(!el) return;
+  el.value = value;
+  el.dispatchEvent(new Event('input', { bubbles:true }));
+  el.dispatchEvent(new Event('change', { bubbles:true }));
+}
+
+function marchClickSeg(segId, valor){
+  const b = document.querySelector(`#${segId} button[data-val="${valor}"]`);
+  if(b) b.click();
+}
+
+// Formato de la web → tipo de acto y formato de la app
+function marchTipoFormato(d){
+  const f = d.formato.toLowerCase();
+  const CONC = { 'ciclos de miércoles':'miercoles', 'conciertos del sábado':'sabado', 'jóvenes intérpretes':'jovenes',
+                 'conciertos didácticos':'didacticos', 'viernes temáticos':'viernes', 'aula de (re)estrenos':'reestrenos' };
+  const CONF = { 'la cuestión palpitante':'palpitante', 'memorias de la fundación':'memorias', 'ciclos de conferencias':'ciclos_conf',
+                 'la exposición explicada':'exposicion', 'cine en la march':'cine' };
+  const BIB  = { 'magia en la march':'magia', 'la biblioteca invita':'biblioteca_invita' };
+  if(CONC[f]) return { tipo:'conciertos', cycle:CONC[f] };
+  if(CONF[f]) return { tipo:'conferencias', cycle:CONF[f] };
+  if(BIB[f])  return { tipo:'biblioteca', cycle:BIB[f] };
+  if(d.seccion === 'conferencia') return { tipo:'conferencias', cycle:'ciclos_conf' };
+  return { tipo:'especiales', libre: d.formato.toUpperCase() };
+}
+
+// Separa el reparto: intérpretes/ponentes, presentador/a y entrevista
+function marchReparto(lineas){
+  let entrevista = '';
+  const presentadores = [];
+  const resto = [];
+  lineas.forEach(l => {
+    if(/entrevistad[oa]s? por/i.test(l)){ entrevista = l; return; }
+    const segs = l.split(/\.\s+/).filter(Boolean);
+    const quedan = segs.filter(s => {
+      const m = s.match(/^(.*),\s*presentación$/i);
+      if(m){ presentadores.push(m[1].trim()); return false; }
+      return true;
+    });
+    if(quedan.length) resto.push(quedan.join('. '));
+  });
+  return { entrevista, presentadores, resto };
+}
+
+// Intenta deducir la formación a partir de los instrumentos
+function marchFormacion(lineas){
+  const VOCES = ['soprano','mezzosoprano','contralto','tenor','barítono','bajo barítono','bajo','contratenor','voz','canto'];
+  const CUERDA = ['violín','viola','violonchelo','contrabajo'];
+  const VIENTO = ['flauta','oboe','clarinete','clarinetes','fagot','fagotes','trompa','trompas'];
+  let personas = 0;
+  const roles = [];
+  const texto = lineas.join(' ').toLowerCase();
+  lineas.join('. ').split(/\.\s+/).forEach(seg => {
+    const m = seg.match(/^(.*),\s*([^,]+)$/);
+    if(!m) return;
+    const n = m[1].split(/\s+y\s+|,\s*/).filter(Boolean).length;
+    personas += n;
+    for(let i = 0; i < n; i++) roles.push(m[2].trim().toLowerCase());
+  });
+  const esVoz = r => VOCES.some(v => r.startsWith(v));
+  let sugerida = '';
+  if(personas === 1 && roles[0].startsWith('piano')) sugerida = 'Piano solo';
+  else if(personas === 2 && roles.some(esVoz) && roles.some(r => r.startsWith('piano'))) sugerida = 'Dúo (voz y piano)';
+  else if(personas === 2) sugerida = 'Dúo instrumental';
+  else if(personas === 3) sugerida = 'Trío';
+  else if(personas === 4 && (/cuarteto/.test(texto) || roles.every(r => CUERDA.includes(r)))) sugerida = 'Cuarteto de cuerda';
+  else if(personas === 5 && roles.every(r => VIENTO.some(v => r.startsWith(v)))) sugerida = 'Quinteto de viento';
+  else if(personas === 5 && roles.some(r => r.startsWith('piano')) && roles.filter(r => CUERDA.includes(r)).length === 4) sugerida = 'Quinteto (piano y cuerda)';
+  if(!sugerida) return '';
+  const opt = Array.from(formacionSelect.options).find(o => o.textContent.trim().toLowerCase() === sugerida.toLowerCase());
+  return opt ? opt.value : '';
+}
+
+function marchAplicarSesion(){
+  const d = marchDatos;
+  if(!d || !d.sesiones.length) return '';
+  const idx = Number(document.getElementById('marchSesion').value || 0);
+  const s = d.sesiones[idx] || d.sesiones[0];
+  marchSet('esc_fecha', s.fecha);
+  let aviso = '';
+  if(s.hora && s.hora !== '00:00') marchSet('hs_hora', s.hora);
+  else aviso = 'La web aún no publica la hora: revisa el campo Hora.';
+  if(state.tipo !== 'palma'){
+    const directo = d.directo && d.soloAuditorioDia !== s.dia;
+    marchSet('retransStreaming', directo ? 'SI' : 'NO');
+  }
+  return aviso;
+}
+
+function marchRellenar(d){
+  const tf = marchTipoFormato(d);
+  setTipo(tf.tipo, true);
+  // Limpia lo que pudiera quedar de un acto cargado antes
+  ['names','ponentes','hs_entrevista','presentacionCargo','hs_ciclo','hs_acto','formatoLibre'].forEach(id => marchSet(id, ''));
+  marchClickSeg('presentacionSeg', 'no');
+  if(tf.libre){
+    marchSet('formatoLibre', tf.libre);
+  } else if(Array.from(cycleSelect.options).some(o => o.value === tf.cycle)){
+    cycleSelect.value = tf.cycle;
+    cycleSelect.dispatchEvent(new Event('change'));
+  }
+
+  marchSet('hs_ciclo', d.ciclo);
+  marchSet('hs_acto', d.acto);
+  if(d.salonAzul || tf.cycle === 'memorias' || tf.cycle === 'magia') setLugarValue('Salón azul');
+
+  const avisos = [];
+  const rep = marchReparto(d.performers);
+  const esConcierto = (state.tipo === 'conciertos' || state.tipo === 'especiales') && d.seccion === 'concierto';
+  if(esConcierto){
+    marchSet('names', rep.resto.join('\n'));
+    if(rep.entrevista) marchSet('hs_entrevista', rep.entrevista);
+    const form = marchFormacion(rep.resto);
+    if(form){ formacionSelect.value = form; formacionSelect.dispatchEvent(new Event('change')); }
+    else avisos.push('No he podido deducir la formación instrumental: elígela tú.');
+    if(rep.presentadores.length) avisos.push('Presentación a cargo de ' + rep.presentadores.join(' y ') + '.');
+  } else {
+    const ponentes = rep.entrevista ? [rep.entrevista].concat(rep.resto) : rep.resto;
+    marchSet('ponentes', ponentes.join('\n'));
+    if(rep.presentadores.length){
+      marchClickSeg('presentacionSeg', 'si');
+      marchSet('presentacionCargo', rep.presentadores.join(' y '));
+    }
+  }
+
+  // Programa → escaleta (una obra por elemento)
+  if(esConcierto && d.obras.length){
+    document.getElementById('escaletaObras').innerHTML = '';
+    d.obras.forEach(o => {
+      addObraItem();
+      const ta = document.getElementById('escaletaObras').lastElementChild.querySelector('.esc-obra-texto');
+      ta.value = [o.compositor, o.obra].filter(Boolean).join('\n');
+    });
+    if(cycleSelect.value === 'miercoles') avisos.push('Añade el descanso en la escaleta: la web no indica dónde va.');
+  }
+
+  // Sesiones
+  const sel = document.getElementById('marchSesion');
+  sel.innerHTML = '';
+  d.sesiones.forEach((s, i) => {
+    const o = document.createElement('option');
+    o.value = i; o.textContent = s.etiqueta;
+    sel.appendChild(o);
+  });
+  const hoy = new Date().toISOString().slice(0, 10);
+  const prox = d.sesiones.findIndex(s => s.fecha >= hoy);
+  sel.value = String(prox >= 0 ? prox : 0);
+  document.getElementById('marchSesionField').style.display = d.sesiones.length > 1 ? '' : 'none';
+  const avisoHora = marchAplicarSesion();
+  if(avisoHora) avisos.unshift(avisoHora);
+  if(d.sesiones.length > 1) avisos.unshift(`Este acto tiene ${d.sesiones.length} sesiones: elige la que corresponde en «Sesión».`);
+  if(d.entrevistaPrevia) avisos.push(`Entrevista previa a las ${d.entrevistaPrevia} (según la web).`);
+  if(d.radio) avisos.push('Se emite también por radio (RNE / Radio Clásica).');
+
+  marchStatus('✔ Datos cargados de la web' + (d.duracion ? ` · Duración: ${d.duracion}` : '') +
+    (avisos.length ? '<br>• ' + avisos.join('<br>• ') : '') +
+    '<br>Revisa los datos antes de generar los documentos.');
+}
+
+document.getElementById('marchLoadBtn').addEventListener('click', async ()=>{
+  const url = document.getElementById('marchUrl').value.trim();
+  if(!/^https:\/\/(www\.)?march\.es\//.test(url)){ marchStatus('Pega el enlace de una ficha de www.march.es o elige un acto de la lista.', true); return; }
+  marchStatus('Leyendo la ficha…');
+  try{
+    marchDatos = parseMarchActo(await marchFetch(url), url);
+    marchRellenar(marchDatos);
+  }catch(e){ marchStatus('No se ha podido cargar: ' + e.message, true); }
+});
+
+document.getElementById('marchSesion').addEventListener('change', ()=>{
+  const aviso = marchAplicarSesion();
+  if(aviso) marchStatus(aviso, true);
+});
+
+document.getElementById('marchAgendaBtn').addEventListener('click', async ()=>{
+  marchStatus('Cargando la agenda…');
+  try{
+    const lista = parseMarchAgenda(await marchFetch('https://www.march.es/es/madrid'));
+    const sel = document.getElementById('marchAgenda');
+    sel.innerHTML = '<option value="">— Elige un acto —</option>';
+    lista.forEach(a => {
+      const o = document.createElement('option');
+      o.value = a.url;
+      o.textContent = a.texto.length > 120 ? a.texto.slice(0, 117) + '…' : a.texto;
+      sel.appendChild(o);
+    });
+    marchStatus(`${lista.length} actos en la agenda.`);
+  }catch(e){ marchStatus('No se ha podido cargar la agenda: ' + e.message, true); }
+});
+
+document.getElementById('marchAgenda').addEventListener('change', e=>{
+  if(e.target.value) document.getElementById('marchUrl').value = e.target.value;
+});
 
 </script>
 </body>
