@@ -3214,19 +3214,23 @@ function parseMarchAgenda(html){
   const doc = new DOMParser().parseFromString(html, 'text/html');
   const vistos = new Set();
   const lista = [];
-  doc.querySelectorAll('a[href*="/es/madrid/"]').forEach(a => {
+  doc.querySelectorAll('.c-snippet').forEach(card => {
+    const a = card.querySelector('a.c-snippet__titular[href]') || card.querySelector('a[href*="/es/madrid/"]');
+    if(!a) return;
     const href = a.getAttribute('href');
     if(!/\/es\/madrid\/(concierto|conferencia|especiales)\/[a-z0-9-]+/.test(href)) return;
     const abs = href.startsWith('http') ? href : 'https://www.march.es' + href;
     if(vistos.has(abs)) return;
-    let el = a;
-    for(let i = 0; i < 6 && el; i++){
-      if(/\b20\d\d\b/.test(el.textContent || '') && (el.textContent || '').length < 400) break;
-      el = el.parentElement;
-    }
-    const txt = marchLimpia(el && /\b20\d\d\b/.test(el.textContent) ? el.textContent : a.textContent);
     vistos.add(abs);
-    lista.push({ url: abs, texto: txt || abs.split('/').pop() });
+    const t = sel => marchLimpia((card.querySelector(sel) || {}).textContent);
+    const fecha = t('.c-snippet__time');
+    const formato = t('.c-snippet__formato');
+    const titulo = marchLimpia(a.textContent);
+    const autores = t('.c-snippet__autores');
+    lista.push({
+      url: abs,
+      texto: [fecha, formato ? formato.toUpperCase() : '', titulo].filter(Boolean).join(' · ') + (autores ? ' — ' + autores : '')
+    });
   });
   return lista;
 }
